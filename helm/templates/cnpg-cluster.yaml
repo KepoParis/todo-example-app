@@ -1,0 +1,24 @@
+{{- if .Values.database.cnpg.enabled }}
+{{- $db := .Values.database.cnpg }}
+{{- $spec := dict
+  "instances" $db.instances
+  "storage" (dict "size" $db.storage.size)
+  "bootstrap" (dict "initdb" (dict "database" $db.database "owner" $db.owner))
+}}
+{{- with $db.imageName }}{{ $_ := set $spec "imageName" . }}{{ end }}
+{{- with $db.storage.storageClass }}{{ $_ := set $spec.storage "storageClass" . }}{{ end }}
+{{- with $db.resources }}{{ $_ := set $spec "resources" . }}{{ end }}
+{{- with $db.parameters }}{{ $_ := set $spec "postgresql" (dict "parameters" .) }}{{ end }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ include "app.cnpgClusterName" . }}
+  labels:
+    {{- include "app.labels" . | nindent 4 }}
+    app.kubernetes.io/component: database
+  annotations:
+    # Argo CD: create the database before the migrations Job (wave 0) and the server (wave 1).
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  {{- mergeOverwrite $spec (deepCopy $db.extraSpec) | toYaml | nindent 2 }}
+{{- end }}

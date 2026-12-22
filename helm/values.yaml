@@ -1,0 +1,140 @@
+nameOverride: ""
+fullnameOverride: ""
+
+# Tag for both images (e.g. a git SHA from CI). Per-component image.tag wins; Chart appVersion is the fallback.
+imageTag: ""
+imagePullSecrets: []
+
+# Shared by server, web and the migration job.
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+server:
+  image:
+    # Build with apps/server/Dockerfile, push, and set this to the pushed repository.
+    repository: todo-example-app-server
+    tag: ""
+    pullPolicy: IfNotPresent
+  replicaCount: 2
+  port: 3000
+  # Extra environment variables, as in a container spec.
+  env: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+web:
+  image:
+    # Build with apps/web/Dockerfile, push, and set this to the pushed repository.
+    repository: todo-example-app-web
+    tag: ""
+    pullPolicy: IfNotPresent
+  replicaCount: 2
+  port: 8080
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 64Mi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Runs `node dist/migrate.mjs` from the server image as a Helm hook Job:
+# after install (once the database accepts connections) and before every upgrade.
+migrations:
+  enabled: true
+  backoffLimit: 4
+  # Gives up waiting for the database after this long.
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 3600
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+
+service:
+  type: ClusterIP
+
+# The server serves Prometheus metrics at GET /metrics on its http port (not through the ingress):
+#   todos{status="done"|"pending"}   todos in the database, the same on every replica: use max()
+#   todo_events_total{event=...}     created/completed/reopened/deleted, per pod: use sum(increase())
+metrics:
+  # prometheus.io/scrape, /port and /path annotations on the server pods, for Prometheus
+  # setups that discover pods by annotation.
+  podAnnotations: true
+  # A ServiceMonitor for the Prometheus Operator (kube-prometheus-stack). Needs its CRDs.
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    # Labels your Prometheus selects ServiceMonitors by, e.g. release: kube-prometheus-stack
+    labels: {}
+  # A ConfigMap holding the "Todos" Grafana dashboard, picked up by the Grafana dashboard
+  # sidecar (on by default in kube-prometheus-stack). The JSON is in dashboards/todos.json.
+  grafanaDashboard:
+    enabled: false
+    # Labels the sidecar watches for.
+    labels:
+      grafana_dashboard: "1"
+    # Namespace of the ConfigMap; empty means the release namespace.
+    namespace: ""
+    # Folder in Grafana, through the sidecar's folder annotation.
+    folder: ""
+
+# The web pods serve the SPA and proxy /api/ to the server, so the ingress only needs the web service.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # cert-manager.io/cluster-issuer: letsencrypt
+  host: todo.example.com
+  tls:
+    enabled: false
+    secretName: ""
+
+database:
+  # A CloudNativePG Cluster created by this release. The CNPG operator must already be installed:
+  #   helm repo add cnpg https://cloudnative-pg.github.io/charts
+  #   helm upgrade --install cnpg cnpg/cloudnative-pg -n cnpg-system --create-namespace
+  cnpg:
+    enabled: true
+    # 1 for dev; 3 for a primary with two replicas and automated failover.
+    instances: 1
+    # Leave empty to use the operator's default PostgreSQL image.
+    imageName: ghcr.io/cloudnative-pg/postgresql:18
+    database: todo
+    owner: todo
+    storage:
+      size: 1Gi
+      # Empty uses the cluster's default StorageClass.
+      storageClass: ""
+    resources: {}
+    # postgresql.conf parameters, e.g. max_connections: "200"
+    parameters: {}
+    # Merged into Cluster.spec as is: backup, plugins, affinity, monitoring, managed roles...
+    # See https://cloudnative-pg.io/documentation/current/cloudnative-pg.v1/#postgresql-cnpg-io-v1-ClusterSpec
+    extraSpec: {}
+
+  # Used when cnpg.enabled is false: an existing Secret holding a postgres:// connection URI.
+  external:
+    existingSecret: ""
+    uriKey: uri

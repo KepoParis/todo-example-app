@@ -1,0 +1,16 @@
+# Build context is the repo root (see apps/*/Dockerfile). Keep it small and secret-free.
+**/node_modules
+**/dist
+**/.env
+**/.env.*
+!**/.env.example
+**/*.log
+.git
+.vite-hooks
+.vscode
+.idea
+.claude
+.DS_Store
+helm
+.ci
+.gitlab-ci*.yml

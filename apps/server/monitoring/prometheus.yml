@@ -1,0 +1,10 @@
+# Local Prometheus for `vp run --filter server monitoring:up`.
+# Scrapes the server running on the host (vp run dev), on the default PORT 3000.
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: server
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:3000"]

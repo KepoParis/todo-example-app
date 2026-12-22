@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: todo-example-app
+    type: file
+    options:
+      # The same dashboard the Helm chart ships (helm/dashboards).
+      path: /var/lib/grafana/dashboards

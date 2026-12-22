@@ -1,0 +1,82 @@
+{{- if .Values.migrations.enabled }}
+# A hook, so it runs:
+#  - post-install: once the CNPG cluster exists (it waits for the database to accept connections);
+#  - pre-upgrade: before the new server pods roll out, so they always see the schema they expect.
+# Keep migrations backward compatible: old pods serve traffic while the new schema is applied.
+#
+# Argo CD renders with `helm template` and cannot tell install from upgrade: it would map
+# post-install,pre-upgrade to PreSync AND PostSync, and the PreSync run would wait on a CNPG
+# secret that does not exist yet on first sync. The argocd.argoproj.io/hook annotation takes
+# precedence over helm.sh/hook there, and runs the Job in the Sync phase as wave 0: after the
+# CNPG cluster (wave -1), before the server Deployment (wave 1). Plain Helm ignores it.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "app.fullname" . }}-migrations
+  labels:
+    {{- include "app.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrations
+  annotations:
+    helm.sh/hook: post-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: {{ .Values.migrations.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "app.labels" . | nindent 8 }}
+        app.kubernetes.io/component: migrations
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      initContainers:
+        # On first install the CNPG primary takes a minute or two to come up. Waiting here keeps
+        # the Job's retry budget for real migration failures.
+        - name: wait-for-db
+          image: {{ include "app.image" (list . .Values.server.image) }}
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            {{- include "app.databaseUrlEnv" . | nindent 12 }}
+          command:
+            - node
+            - -e
+            - |
+              const net = require("node:net");
+              const { hostname, port } = new URL(process.env.DATABASE_URL);
+              const attempt = () => {
+                const socket = net.connect(Number(port) || 5432, hostname);
+                socket.setTimeout(3000);
+                socket.on("connect", () => { console.log(`${hostname} is accepting connections`); socket.end(); process.exit(0); });
+                const retry = () => { socket.destroy(); console.log(`waiting for ${hostname}...`); setTimeout(attempt, 3000); };
+                socket.on("error", retry);
+                socket.on("timeout", retry);
+              };
+              attempt();
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+      containers:
+        - name: migrate
+          image: {{ include "app.image" (list . .Values.server.image) }}
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            {{- include "app.databaseUrlEnv" . | nindent 12 }}
+          command: ["node", "dist/migrate.mjs"]
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+{{- end }}

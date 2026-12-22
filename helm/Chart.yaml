@@ -1,0 +1,8 @@
+apiVersion: v2
+name: todo-example-app
+description: Todo app (Effect API server + Vue web) with a CloudNativePG Postgres cluster
+type: application
+version: 0.1.0
+# Default image tag for server and web, unless imageTag or <component>.image.tag is set.
+appVersion: "0.1.0"
+kubeVersion: ">=1.29.0-0"

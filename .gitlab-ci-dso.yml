@@ -1,0 +1,198 @@
+# Pipeline for the Cloud Pi Native DSO GitLab (https://cloud-pi-native.fr).
+# Runs the checks and the e2e tests, then builds the server and web images and pushes them to Harbor.
+#
+# Notes:
+#   - Docker Hub images come through the Harbor mirror ($REMOTE_DOCKER_HUB_REGISTRY), for jobs and Dockerfiles.
+#   - pnpm is installed with npm, not setup-vp, so packages come from the registry the npmrc names
+#     (see .npm-config). vp runs from node_modules.
+#   - e2e installs Chromium in node:26: the Playwright image lives on mcr.microsoft.com, not Docker Hub.
+#
+# Image tags: $CI_COMMIT_TAG on a tag pipeline, else $CI_COMMIT_SHORT_SHA.
+# Pushed as $IMAGE_REPOSITORY/todo-example-app-server:<tag> and $IMAGE_REPOSITORY/todo-example-app-web:<tag>.
+
+include:
+  - project: $CATALOG_PATH
+    file:
+      - vault-ci.yml
+      - kaniko-ci.yml
+    ref: main
+
+# default:
+#   tags:
+#     - ADD_CUSTOM_TAG_HERE
+
+variables:
+  # REGISTRY_HOST and IMAGE_REPOSITORY come from read_secret (vault.env). A project CI/CD variable wins.
+  REMOTE_DOCKER_HUB_REGISTRY: $REGISTRY_HOST/dockerhub
+  REGISTRY_URL: $IMAGE_REPOSITORY
+  NODE_IMAGE: $REMOTE_DOCKER_HUB_REGISTRY/library/node:26
+  # Same pnpm as package.json#devEngines and the Dockerfiles.
+  PNPM_VERSION: "12.29.0"
+  # npm registry for every package: the project's Nexus npm group, over HTTPS. It holds the hosted <project>-npm
+  # repo and, added by hand in Nexus, npm-proxy (a proxy of registry.npmjs.org). The console resets the group's
+  # members on each project sync: re-add npm-proxy if installs start failing with 404.
+  # Not $NEXUS_HOST_URL: over plain http, pnpm 12 sends credentials for tarballs only to localhost, so Nexus
+  # answers 401. pnpm trusts the platform CA through NODE_EXTRA_CA_CERTS (set from $CA_BUNDLE below).
+  # Empty: npmjs.org (through the platform proxy, if set).
+  NPM_REGISTRY: https://${NEXUS_HOSTNAME}/repository/${PROJECT_PATH}-npm-group/
+  # Scopes served by the project's Nexus npm repo, as in the catalog's node-npm.yml. Example: "@my-group".
+  PRIVATE_GROUPS: ""
+  NEXUS_NPM_REGISTRY: ${NEXUS_HOSTNAME}/repository/${PROJECT_PATH}-npm
+
+stages:
+  - read-secret
+  - test
+  - build
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+# Vault secrets (Harbor auth, Nexus credentials, REGISTRY_HOST, IMAGE_REPOSITORY) for the next jobs.
+read_secret:
+  stage: read-secret
+  extends:
+    - .vault:read_secret
+
+# Writes .ci/npmrc: NPM_REGISTRY and PRIVATE_GROUPS with the Nexus credentials. The platform's $NPM_FILE
+# is not used: the socle's npm_file.j2 points at $NEXUS_HOST_URL/<user>-npm (no /repository/).
+# POSIX sh: the kaniko image runs it too.
+.npm-config:
+  script:
+    - |
+      mkdir -p "$CI_PROJECT_DIR/.ci"
+      npmrc="$CI_PROJECT_DIR/.ci/npmrc"
+      : > "$npmrc"
+      if [ -z "${NEXUS_CREDS_B64:-}" ] && [ -n "${NEXUS_PASSWORD:-}" ]; then
+        NEXUS_CREDS_B64=$(printf '%s' "$NEXUS_USERNAME:$NEXUS_PASSWORD" | base64 | tr -d '\n')
+      fi
+      if [ -n "$NPM_REGISTRY" ]; then
+        registry="${NPM_REGISTRY%/}/"
+        echo "registry=$registry" >> "$npmrc"
+        if [ -n "${NEXUS_CREDS_B64:-}" ]; then
+          # Keyed by host, not by repository path, so every URL on that host (metadata, tarballs) gets it.
+          host="${registry#*://}"
+          echo "//${host%%/*}/:_auth=$NEXUS_CREDS_B64" >> "$npmrc"
+        fi
+      fi
+      if [ -n "$PRIVATE_GROUPS" ]; then
+        for group in $PRIVATE_GROUPS; do
+          echo "$group:registry=https://$NEXUS_NPM_REGISTRY/" >> "$npmrc"
+        done
+        if [ -n "${NEXUS_CREDS_B64:-}" ]; then
+          echo "//$NEXUS_NPM_REGISTRY/:_auth=$NEXUS_CREDS_B64" >> "$npmrc"
+        fi
+      fi
+      echo "npm registries:"
+      grep -E 'registry=' "$npmrc" || echo "  registry.npmjs.org (default)"
+
+# Node.js job: trusts $CA_BUNDLE, installs pnpm and the workspace dependencies.
+.pnpm:
+  image: $NODE_IMAGE
+  needs:
+    - read_secret
+  cache:
+    key:
+      files:
+        - pnpm-lock.yaml
+    paths:
+      - .ci/pnpm-store/
+  before_script:
+    - if [ -n "${CA_BUNDLE:-}" ] && [ -f "$CA_BUNDLE" ]; then export NODE_EXTRA_CA_CERTS="$CA_BUNDLE"; fi
+    - !reference [.npm-config, script]
+    - cp .ci/npmrc .npmrc
+    # Outside the repo: npm refuses to run in it (package.json#devEngines names pnpm).
+    - (cd / && npm install --no-audit --no-fund --userconfig "$CI_PROJECT_DIR/.npmrc" --prefix "$CI_PROJECT_DIR/.ci/tools" -g "pnpm@$PNPM_VERSION")
+    - export PATH="$CI_PROJECT_DIR/.ci/tools/bin:$PATH"
+    - pnpm --version
+    - pnpm install --frozen-lockfile --store-dir "$CI_PROJECT_DIR/.ci/pnpm-store"
+  interruptible: true
+
+check:
+  stage: test
+  extends: .pnpm
+  timeout: 15m
+  script:
+    # Format, lint and type check.
+    - pnpm exec vp check
+    # Unit tests of every package. Vitest writes JUnit files in CI (see apps/*/vite.config.ts).
+    - pnpm exec vp run -r test
+  artifacts:
+    when: always
+    expire_in: 2 weeks
+    reports:
+      junit: apps/*/test-results/vitest-junit.xml
+
+e2e:
+  stage: test
+  extends: .pnpm
+  services:
+    - name: $REMOTE_DOCKER_HUB_REGISTRY/library/postgres:18-alpine
+      alias: postgres
+  variables:
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: postgres
+    # The tests create and migrate this database (apps/e2e/scripts/prepare-db.ts).
+    E2E_DATABASE_URL: postgres://postgres:postgres@postgres:5432/todo_e2e
+    # Set to a mirror of the Playwright CDN if the runner cannot reach it.
+    # PLAYWRIGHT_DOWNLOAD_HOST: https://<mirror>
+  timeout: 25m
+  script:
+    # Chromium and its system libraries (apt, needs root), at the @playwright/test version of the lockfile.
+    - pnpm --filter e2e exec playwright install --with-deps chromium
+    # Builds server and web, then starts both and runs the tests (apps/e2e/playwright.config.ts).
+    - pnpm exec vp run --filter e2e test:e2e
+  artifacts:
+    when: always
+    expire_in: 2 weeks
+    paths:
+      - apps/e2e/playwright-report/
+      - apps/e2e/test-results/
+    reports:
+      junit: apps/e2e/test-results/junit.xml
+
+# Builds one image with kaniko from the repo root and pushes it to $REGISTRY_URL/$IMAGE_NAME:$TAG.
+# Runs on branch pushes and tags, not on merge request pipelines.
+.image:
+  stage: build
+  extends:
+    - .kaniko:simple-build-push
+  needs:
+    - read_secret
+    - check
+  rules:
+    - if: $CI_COMMIT_TAG
+      variables:
+        TAG: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "merge_request_event"
+      variables:
+        TAG: $CI_COMMIT_SHORT_SHA
+  variables:
+    DOCKERFILE: Dockerfile
+  before_script:
+    # Docker tags allow [A-Za-z0-9_.-] only.
+    - export TAG=$(printf '%s' "$TAG" | tr -c 'A-Za-z0-9_.-' '-')
+    - !reference [.npm-config, script]
+    # Build args (no spaces: the catalog script splits EXTRA_BUILD_ARGS on whitespace).
+    # The npmrc and the CA only reach the build stages, not the pushed image.
+    - EXTRA_BUILD_ARGS="--build-arg DOCKER_HUB=$REMOTE_DOCKER_HUB_REGISTRY"
+    - if [ -s .ci/npmrc ]; then EXTRA_BUILD_ARGS="$EXTRA_BUILD_ARGS --build-arg NPMRC_B64=$(base64 < .ci/npmrc | tr -d '\n')"; fi
+    - if [ -n "${CA_BUNDLE:-}" ] && [ -f "$CA_BUNDLE" ]; then EXTRA_BUILD_ARGS="$EXTRA_BUILD_ARGS --build-arg EXTRA_CA_B64=$(base64 < "$CA_BUNDLE" | tr -d '\n')"; fi
+    - export EXTRA_BUILD_ARGS
+    - echo "Pushing $REGISTRY_URL/$IMAGE_NAME:$TAG"
+
+image-server:
+  extends: .image
+  variables:
+    WORKING_DIR: apps/server
+    IMAGE_NAME: todo-example-app-server
+
+image-web:
+  extends: .image
+  variables:
+    WORKING_DIR: apps/web
+    IMAGE_NAME: todo-example-app-web

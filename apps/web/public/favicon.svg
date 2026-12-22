@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <style>
+    .box { fill: #171717; }
+    .check { stroke: #fafafa; }
+    @media (prefers-color-scheme: dark) {
+      .box { fill: #fafafa; }
+      .check { stroke: #171717; }
+    }
+  </style>
+  <rect class="box" x="2" y="2" width="28" height="28" rx="7" />
+  <path class="check" d="M9.5 16.5l4.5 4.5 8.5-9" fill="none" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

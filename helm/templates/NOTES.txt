@@ -1,0 +1,20 @@
+{{- if .Values.ingress.enabled }}
+The app is at http{{ if .Values.ingress.tls.enabled }}s{{ end }}://{{ .Values.ingress.host }}
+{{- else }}
+Reach the app with a port-forward:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "app.webName" . }} 8080:80
+  open http://localhost:8080 (API docs: http://localhost:8080/api/docs)
+{{- end }}
+
+{{- if .Values.database.cnpg.enabled }}
+
+Database: CloudNativePG cluster {{ include "app.cnpgClusterName" . }}
+  kubectl -n {{ .Release.Namespace }} get cluster {{ include "app.cnpgClusterName" . }}
+  kubectl cnpg -n {{ .Release.Namespace }} psql {{ include "app.cnpgClusterName" . }} -- {{ .Values.database.cnpg.database }}
+Connection URI for user {{ .Values.database.cnpg.owner }}: Secret {{ include "app.cnpgClusterName" . }}-app, key "uri".
+{{- end }}
+{{- if .Values.migrations.enabled }}
+
+Migrations run as Job {{ include "app.fullname" . }}-migrations (deleted when it succeeds):
+  kubectl -n {{ .Release.Namespace }} logs job/{{ include "app.fullname" . }}-migrations --all-containers
+{{- end }}
